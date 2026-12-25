@@ -44,7 +44,7 @@ func UnpackResponse(data []byte) (Response, error) {
 	case RESPONSE_ERROR:
 		r.Ok = false
 		r.Msg = data[5:]
-		r.Padding = RESPONSE_MULTI_END
+		r.Padding = RESPONSE_END
 	case RESPONSE_MULTI_BEGIN:
 		r.Ok = true
 		r.Padding = RESPONSE_MULTI_BEGIN

@@ -5,6 +5,75 @@ import (
 	"testing"
 )
 
+func TestArrayNilSlots(t *testing.T) {
+	// Skynet packstring({"A", "B", "C"}) after clearing the second slot.
+	want := []byte{0x1e, 0x0c, 'A', 0, 0x0c, 'C', 0}
+	for _, missing := range []Value{Nil{}, nil} {
+		row := Table{Array: []Value{String("A"), missing, String("C")}}
+		wire, err := Serialize([]Value{row})
+		if err != nil || !bytes.Equal(wire, want) {
+			t.Fatalf("array with %T: got %x, %v, want %x", missing, wire, err, want)
+		}
+		batch := Table{Array: []Value{missing, row, missing}, Hash: map[Value]Value{String("ok"): Boolean(true)}}
+		wire, err = Serialize([]Value{batch, Integer(42)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		values, err := Deserialize(wire)
+		if err != nil || len(values) != 2 || values[1] != Integer(42) {
+			t.Fatalf("lost following return value: %v, %v", values, err)
+		}
+		got := values[0].(Table)
+		if len(got.Array) != 3 || got.Array[0] != (Nil{}) || got.Array[2] != (Nil{}) || got.Hash[String("ok")] != Boolean(true) {
+			t.Fatalf("wrong pipeline structure: %#v", got)
+		}
+		fields := got.Array[1].(Table).Array
+		if len(fields) != 3 || fields[0] != String("A") || fields[1] != (Nil{}) || fields[2] != String("C") {
+			t.Fatalf("wrong field positions: %#v", fields)
+		}
+	}
+}
+
+func TestNestedSerializationError(t *testing.T) {
+	// A nil hash value is invalid even though nil array slots are valid.
+	bad := Table{Hash: map[Value]Value{String("bad"): Nil{}}}
+	batch := Table{Array: []Value{Integer(1), Table{Array: []Value{bad}}}}
+	if wire, err := Serialize([]Value{String("prefix"), batch}); err == nil || wire != nil {
+		t.Fatalf("expected error without partial output, got %x, %v", wire, err)
+	}
+}
+
+func TestTableDepth(t *testing.T) {
+	for _, kind := range []string{"array", "hash", "mixed"} {
+		t.Run(kind, func(t *testing.T) {
+			var v Value = Integer(1)
+			for i := 1; i <= 32; i++ {
+				if kind == "hash" || kind == "mixed" && i%2 == 0 {
+					v = Table{Hash: map[Value]Value{String("x"): v}}
+				} else {
+					v = Table{Array: []Value{v}}
+				}
+			}
+			wire, err := Serialize([]Value{v})
+			if err != nil {
+				t.Fatalf("32 levels: %v", err)
+			}
+			values, err := Deserialize(wire)
+			if err != nil || len(values) != 1 {
+				t.Fatalf("invalid 32-level payload: %x, %v", wire, err)
+			}
+			if data, err := Serialize([]Value{Table{Array: values}}); err == nil || data != nil {
+				t.Fatal("serialized a value nested 33 levels deep")
+			}
+			// Wrap the known good wire in a one-element array to bypass Serialize.
+			deeper := append([]byte{0x0e}, wire...)
+			if _, err := Deserialize(append(deeper, 0)); err == nil {
+				t.Fatal("decoded a value nested 33 levels deep")
+			}
+		})
+	}
+}
+
 func TestSerilizeIntegerZero(t *testing.T) {
 	buf := bytes.NewBuffer(nil)
 	serilizeInteger(buf, 0)

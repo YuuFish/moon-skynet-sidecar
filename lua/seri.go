@@ -9,10 +9,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"io"
 )
 
 const MAX_COOKIE = 32
+const maxDepth = 32 // MAX_DEPTH in Skynet's lua-seri.c
 
 func combineType(t uint8, v uint8) uint8 {
 	return t | (v << 3)
@@ -31,11 +31,8 @@ func Serialize(values []Value) ([]byte, error) {
 func Deserialize(data []byte) ([]Value, error) {
 	buf := bytes.NewBuffer(data)
 	values := make([]Value, 0)
-	for {
-		value, err := deserilizeLuaValue(buf)
-		if err == io.EOF {
-			break
-		}
+	for buf.Len() > 0 {
+		value, err := deserilizeLuaValue(buf, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -45,27 +42,25 @@ func Deserialize(data []byte) ([]Value, error) {
 }
 
 func serilizeLuaValue(buf *bytes.Buffer, v Value, depth int) error {
-	if depth > 32 {
+	if depth > maxDepth {
 		return fmt.Errorf("serialize can't pack too deep")
 	}
-	switch v.LuaType() {
-	case LUA_NIL:
+	switch v := v.(type) {
+	case Nil, nil:
 		serilizeNil(buf)
-	case LUA_BOOLEAN:
-		serilizeBoolean(buf, v.(Boolean))
-	case LUA_INTEGER:
-		serilizeInteger(buf, v.(Integer))
-	case LUA_REAL:
-		serilizeReal(buf, v.(Real))
-	case LUA_STRING:
-		serilizeString(buf, v.(String))
-	case LUA_TABLE:
-		err := serilizeTable(buf, v.(Table), depth+1)
-		if err != nil {
-			return err
-		}
+	case Boolean:
+		serilizeBoolean(buf, v)
+	case Integer:
+		serilizeInteger(buf, v)
+	case Real:
+		serilizeReal(buf, v)
+	case String:
+		serilizeString(buf, v)
+	case Table:
+		// Entering a table adds one level for both its array and hash parts.
+		return serilizeTable(buf, v, depth+1)
 	default:
-		return fmt.Errorf("unsupported lua value type: %v", v.LuaType())
+		return fmt.Errorf("unsupported lua value type: %T", v)
 	}
 	return nil
 }
@@ -95,12 +90,9 @@ func serilizeTableArray(buf *bytes.Buffer, array []Value, depth int) error {
 	} else {
 		buf.WriteByte(combineType(TYPE_TABLE, uint8(arrLen)))
 	}
+	// The array length is explicit, so nil occupies a slot like any other value.
 	for _, v := range array {
-		if v.LuaType() == LUA_NIL {
-			return fmt.Errorf("array value can't be nil")
-		}
-		err := serilizeLuaValue(buf, v, depth+1)
-		if err != nil {
+		if err := serilizeLuaValue(buf, v, depth); err != nil {
 			return err
 		}
 	}
@@ -108,27 +100,23 @@ func serilizeTableArray(buf *bytes.Buffer, array []Value, depth int) error {
 }
 
 func serilizeTable(buf *bytes.Buffer, table Table, depth int) error {
-	if table.Array != nil && len(table.Array) > 0 {
-		serilizeTableArray(buf, table.Array, depth+1)
-	} else {
-		buf.WriteByte(combineType(TYPE_TABLE, 0))
+	if err := serilizeTableArray(buf, table.Array, depth); err != nil {
+		return err
 	}
-	if table.Hash != nil {
-		for k, v := range table.Hash {
-			if k.LuaType() == LUA_TABLE || k.LuaType() == LUA_NIL {
-				return fmt.Errorf("table key can't be table, array or nil")
-			}
-			if v.LuaType() == LUA_NIL {
-				return fmt.Errorf("table value can't be nil")
-			}
-			err := serilizeLuaValue(buf, k, depth+1)
-			if err != nil {
-				return err
-			}
-			err = serilizeLuaValue(buf, v, depth+1)
-			if err != nil {
-				return err
-			}
+	for k, v := range table.Hash {
+		switch k.(type) {
+		case Boolean, Integer, Real, String:
+		default:
+			return fmt.Errorf("invalid table key: %T", k)
+		}
+		if v == nil || v == (Nil{}) {
+			return fmt.Errorf("table value can't be nil")
+		}
+		if err := serilizeLuaValue(buf, k, depth); err != nil {
+			return err
+		}
+		if err := serilizeLuaValue(buf, v, depth); err != nil {
+			return err
 		}
 	}
 	serilizeNil(buf) // end of table
@@ -183,7 +171,10 @@ func serilizeInteger(buf *bytes.Buffer, v Integer) {
 	binary.Write(buf, binary.LittleEndian, uint32(v))
 }
 
-func deserilizeLuaValue(buf *bytes.Buffer) (Value, error) {
+func deserilizeLuaValue(buf *bytes.Buffer, depth int) (Value, error) {
+	if depth > maxDepth {
+		return nil, fmt.Errorf("deserialize can't unpack too deep")
+	}
 	head, err := buf.ReadByte()
 	if err != nil {
 		return nil, err
@@ -215,13 +206,13 @@ func deserilizeLuaValue(buf *bytes.Buffer) (Value, error) {
 	case TYPE_LONG_STRING:
 		return deserilizeLongString(buf, cookie)
 	case TYPE_TABLE:
-		return deserilizeTable(buf, cookie)
+		return deserilizeTable(buf, cookie, depth+1)
 	default:
 		return nil, fmt.Errorf("unsupported lua value type: %v", typ)
 	}
 }
 
-func deserilizeTable(buf *bytes.Buffer, arrLen uint8) (Value, error) {
+func deserilizeTable(buf *bytes.Buffer, arrLen uint8, depth int) (Value, error) {
 	var arrSize Integer
 	if arrLen == MAX_COOKIE-1 {
 		var head uint8
@@ -246,26 +237,27 @@ func deserilizeTable(buf *bytes.Buffer, arrLen uint8) (Value, error) {
 		Hash:  make(map[Value]Value),
 	}
 	for i := 0; i < int(arrSize); i++ {
-		v, err := deserilizeLuaValue(buf)
+		v, err := deserilizeLuaValue(buf, depth)
 		if err != nil {
 			return nil, err
 		}
 		table.Array[i] = v
 	}
 	for {
-		key, err := deserilizeLuaValue(buf)
+		// The hash terminator is framing, not another nested Lua value.
+		if buf.Len() > 0 && buf.Bytes()[0] == TYPE_NIL {
+			buf.Next(1)
+			break
+		}
+		key, err := deserilizeLuaValue(buf, depth)
 		if err != nil {
 			return nil, err
 		}
-		if key.LuaType() == LUA_NIL {
-			break
-		}
-		value, err := deserilizeLuaValue(buf)
+		value, err := deserilizeLuaValue(buf, depth)
 		if err != nil {
 			return nil, err
 		}
 		table.Hash[key] = value
-
 	}
 	return table, nil
 }
